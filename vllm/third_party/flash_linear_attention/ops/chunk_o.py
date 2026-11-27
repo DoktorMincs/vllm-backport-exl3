@@ -112,15 +112,22 @@ def chunk_fwd_kernel_o(
         # [BT, BK] @ [BK, BT] -> [BT, BT]
         b_A += tl.dot(b_q, b_k)
 
+    o_t = i_t * BT + tl.arange(0, BT)
+    m_t = o_t < T
+
     if USE_G:
         g += bos * H + i_h
         p_g = tl.make_block_ptr(g, (T,), (H,), (i_t * BT,), (BT,), (0,))
         b_g = tl.load(p_g, boundary_check=(0,))
+        # A partial boundary chunk leaves the tail lanes of b_g uninitialised
+        # (or a NaN); exp() then turns them into inf/NaN and the [BT, BT]
+        # subtraction below mixes that into valid rows. The gate is a per-token
+        # decay, so zeroing the padded lanes is the neutral value: exp(0) = 1,
+        # exactly what the masked b_A/b_o stores assume.
+        b_g = tl.where(m_t, b_g, 0.0)
         b_o = b_o * exp(b_g)[:, None]
         b_A = b_A * exp(b_g[:, None] - b_g[None, :])
 
-    o_t = i_t * BT + tl.arange(0, BT)
-    m_t = o_t < T
     m_A = (o_t[:, None] >= o_t[None, :]) & (m_t[:, None] & m_t)
     b_A = tl.where(m_A, b_A, 0)
 
