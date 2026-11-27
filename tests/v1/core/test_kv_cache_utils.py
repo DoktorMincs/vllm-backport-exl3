@@ -4029,3 +4029,137 @@ def test_deepseek_v4_annotation_requires_model_type():
     )
 
     assert not any(g.is_eagle_group for g in groups)
+
+
+def test_sliding_window_bucket_pads_itself_not_the_target_buckets():
+    # Qwen3.8-27B + DFlash2 geometry: 16 full-attention + 48 mamba target
+    # layers, and the drafter's 5 sliding-window layers. Taking the minimum
+    # bucket (5) as the group size pads the target's full-attention layers to
+    # 20 (+25% KV memory per token) and mamba to 50. Taking gcd(16, 48) = 8
+    # instead pads only the sliding-window group, whose blocks die at the
+    # window edge anyway.
+    full = FullAttentionSpec(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=64,
+        dtype=torch.float16,
+    )
+    mamba = MambaSpec(
+        block_size=16,
+        shapes=((1, 1),),
+        dtypes=(torch.float16,),
+    )
+    sliding = SlidingWindowSpec(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=64,
+        dtype=torch.float16,
+        sliding_window=128,
+    )
+
+    kv_cache_spec = {}
+    for i in range(16):
+        kv_cache_spec[f"model.layers.{i}.self_attn.attn"] = full
+    for i in range(16, 64):
+        kv_cache_spec[f"model.layers.{i}.linear_attn"] = mamba
+    for i in range(5):
+        kv_cache_spec[f"draft.layers.{i}.self_attn.attn"] = sliding
+
+    groups = kv_cache_utils._get_kv_cache_groups_uniform_page_size(kv_cache_spec)
+
+    # 16/8 + 48/8 + ceil(5/8) = 2 + 6 + 1 groups; 15 without the fix.
+    assert len(groups) == 9
+    for group in groups:
+        if isinstance(group.kv_cache_spec, SlidingWindowSpec):
+            assert len(group.layer_names) == 5
+        elif isinstance(group.kv_cache_spec, MambaSpec):
+            assert len(group.layer_names) == 8
+        else:
+            assert isinstance(group.kv_cache_spec, FullAttentionSpec)
+            assert len(group.layer_names) == 8
+
+
+def test_sliding_window_group_size_unchanged_without_smaller_sw_bucket():
+    # Sliding-window layers are not the smallest bucket: the historical
+    # min-bucket group size must be kept untouched.
+    full = FullAttentionSpec(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=64,
+        dtype=torch.float16,
+    )
+    sliding = SlidingWindowSpec(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=64,
+        dtype=torch.float16,
+        sliding_window=128,
+    )
+    layer_buckets = [[f"full.{i}" for i in range(10)], [f"sw.{i}" for i in range(20)]]
+    spec_buckets = [[full] * 10, [sliding] * 20]
+
+    assert (
+        kv_cache_utils._prefer_padding_sliding_window_buckets(
+            layer_buckets, spec_buckets, 10
+        )
+        == 10
+    )
+
+
+def test_sliding_window_group_size_keeps_group_size_without_common_divisor():
+    # Bucket sizes with no common divisor (13 and 7) leave nothing to pick.
+    full = FullAttentionSpec(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=64,
+        dtype=torch.float16,
+    )
+    sliding = SlidingWindowSpec(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=64,
+        dtype=torch.float16,
+        sliding_window=128,
+    )
+    layer_buckets = [
+        [f"sw.{i}" for i in range(12)],
+        [f"full.{i}" for i in range(13)],
+        [f"local.{i}" for i in range(7)],
+    ]
+    spec_buckets = [[sliding] * 12, [full] * 13, [full] * 7]
+
+    assert (
+        kv_cache_utils._prefer_padding_sliding_window_buckets(
+            layer_buckets, spec_buckets, 12
+        )
+        == 12
+    )
+
+
+def test_sliding_window_group_size_bounded_by_bucket_size():
+    # Padding a sliding-window bucket by more than its own size costs more
+    # than the padding it saves, so a divisor is only accepted when the
+    # padding stays below the bucket size: 1 sw layer + 3 full layers leaves
+    # no acceptable divisor -> caller's group_size.
+    full = FullAttentionSpec(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=64,
+        dtype=torch.float16,
+    )
+    sliding = SlidingWindowSpec(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=64,
+        dtype=torch.float16,
+        sliding_window=128,
+    )
+    layer_buckets = [[f"sw.{i}" for i in range(1)], [f"full.{i}" for i in range(3)]]
+    spec_buckets = [[sliding], [full] * 3]
+
+    assert (
+        kv_cache_utils._prefer_padding_sliding_window_buckets(
+            layer_buckets, spec_buckets, 1
+        )
+        == 1
+    )
