@@ -108,6 +108,7 @@ class KVCacheCoordinator(ABC):
         self.eagle_group_ids: set[int] = {
             i for i, g in enumerate(kv_cache_config.kv_cache_groups) if g.is_eagle_group
         }
+        explicitly_annotated = bool(self.eagle_group_ids)
         # Conservatively fall back to flag all groups when no group is flagged.
         if use_eagle and not self.eagle_group_ids:
             self.eagle_group_ids = set(range(len(kv_cache_config.kv_cache_groups)))
@@ -152,10 +153,24 @@ class KVCacheCoordinator(ABC):
             for i, kv_cache_group in enumerate(self.kv_cache_config.kv_cache_groups)
         )
         # Match Mamba checkpoints to Eagle's attention replay boundary.
+        # Deliberately keyed on the *global* use_eagle bit, not on
+        # eagle_group_ids: Scheduler._mamba_block_aligned_split shifts its Mamba
+        # tail stop on the same global bit, and the two sides must agree.
         if use_eagle:
             for manager in self.single_type_managers:
                 if isinstance(manager, MambaManager):
                     manager.drop_eagle_checkpoint_block = True
+            # An explicit draft-group annotation must never cover a Mamba group
+            # (see _annotate_eagle_groups): flagging one would widen its lookup
+            # window to two consecutive chunks, which align-mode checkpointing
+            # never produces, zeroing its reuse. The all-groups fallback above
+            # does cover Mamba groups; that pre-existing case is not asserted.
+            if explicitly_annotated:
+                assert not any(
+                    isinstance(manager, MambaManager)
+                    and manager.kv_cache_group_id in self.eagle_group_ids
+                    for manager in self.single_type_managers
+                ), "A Mamba KV cache group must never be annotated as a draft group"
 
         # A positive retention interval must be a multiple of the base hit granularity
         # (``scheduler_block_size``) to land on real cache-hit boundaries.

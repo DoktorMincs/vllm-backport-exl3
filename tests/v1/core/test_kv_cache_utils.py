@@ -3885,8 +3885,34 @@ def test_iter_layer_specs_returns_group_members():
     assert list(iter_layer_specs(wrapped)) == [full, mla]
 
 
-def _spec_decode_grouping_config(method="dspark", model_type=None):
-    """Grouping config with an EAGLE-family speculative method enabled."""
+def _spec_decode_grouping_config(
+    method="dspark",
+    model_type=None,
+    *,
+    dflash=False,
+    draft_layer_types=None,
+    num_hidden_layers=None,
+    total_num_hidden_layers=None,
+):
+    """Grouping config with an EAGLE-family speculative method enabled.
+
+    ``dflash`` enables the DFlash drafter signal: its draft HF config carries
+    ``layer_types``/``num_hidden_layers`` and the target reports its own layer
+    count, which together place the drafter's layers right after the target's.
+    """
+    draft_hf_config = None
+    if draft_layer_types is not None:
+        draft_hf_config = SimpleNamespace(
+            layer_types=list(draft_layer_types),
+            num_hidden_layers=(
+                num_hidden_layers
+                if num_hidden_layers is not None
+                else len(draft_layer_types)
+            ),
+        )
+    model_config = SimpleNamespace(hf_config=SimpleNamespace(model_type=model_type))
+    if total_num_hidden_layers is not None:
+        model_config.get_total_num_hidden_layers = lambda: total_num_hidden_layers
     return SimpleNamespace(
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
         cache_config=SimpleNamespace(
@@ -3894,11 +3920,17 @@ def _spec_decode_grouping_config(method="dspark", model_type=None):
                 is_block_outermost=True
             )
         ),
-        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type=model_type)),
+        model_config=model_config,
         speculative_config=SimpleNamespace(
             method=method,
             use_eagle=lambda: True,
             use_eagle_block_drop=lambda: True,
+            use_dflash=lambda: dflash,
+            draft_model_config=(
+                SimpleNamespace(hf_config=draft_hf_config)
+                if draft_hf_config is not None
+                else None
+            ),
         ),
     )
 
@@ -3986,6 +4018,132 @@ def test_no_warning_when_draft_group_is_identified(caplog_vllm):
     )
 
     assert "could be identified as the draft model's" not in caplog_vllm.text
+
+
+# ---------------------------------------------------------------------------
+# Rule 3: DFlash drafter, identified by the exact layer names it registers.
+
+
+_DFLASH_DRAFT_LAYERS = [f"model.layers.{64 + i}.self_attn.attn" for i in range(5)]
+
+
+def _qwen38_dflash_specs(*, extra_sw_layers=0):
+    """Qwen3.8-27B + DFlash2: 16 full + 48 mamba + the drafter's 5 SW layers.
+
+    Every spec has the same 128-byte block page, so the deployed
+    uniform-page-size grouping path runs unchanged and the 16/48/5 buckets
+    become 2 + 6 + 1 groups.
+    """
+    common = dict(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16)
+    full = FullAttentionSpec(**common)
+    mamba = MambaSpec(
+        block_size=16,
+        shapes=((2048,),),
+        dtypes=(torch.float16,),
+        mamba_cache_mode="align",
+    )
+    sliding = SlidingWindowSpec(sliding_window=128, **common)
+    specs = {}
+    for i in range(16):
+        specs[f"model.layers.{i}.self_attn.attn"] = full
+    for i in range(16, 64):
+        specs[f"model.layers.{i}.linear_attn"] = mamba
+    for i in range(extra_sw_layers):
+        specs[f"model.layers.{64 + 5 + i}.self_attn.attn"] = sliding
+    for name in _DFLASH_DRAFT_LAYERS:
+        specs[name] = sliding
+    return specs
+
+
+def _dflash_grouping_config(**kwargs):
+    return _spec_decode_grouping_config(
+        "dflash",
+        dflash=True,
+        draft_layer_types=["sliding_attention"] * 5,
+        total_num_hidden_layers=64,
+        **kwargs,
+    )
+
+
+def test_dflash_draft_sliding_window_group_flagged(caplog_vllm):
+    groups = get_kv_cache_groups(_dflash_grouping_config(), _qwen38_dflash_specs())
+
+    assert len(groups) == 9
+    flagged = [g for g in groups if g.is_eagle_group]
+    assert len(flagged) == 1
+    assert set(flagged[0].layer_names) == set(_DFLASH_DRAFT_LAYERS)
+    # The positive signal the boot log used to lack.
+    assert "Flagging KV cache group" in caplog_vllm.text
+    assert "could be identified as the draft model's" not in caplog_vllm.text
+
+
+def test_dflash_annotation_disabled_by_env(caplog_vllm, monkeypatch):
+    # The kill switch must restore the pre-existing flag-all fallback.
+    monkeypatch.setenv("VLLM_DFLASH_EAGLE_GROUP", "0")
+    groups = get_kv_cache_groups(_dflash_grouping_config(), _qwen38_dflash_specs())
+
+    assert not any(g.is_eagle_group for g in groups)
+    assert "could be identified as the draft model's" in caplog_vllm.text
+
+
+def test_dflash_annotation_requires_all_sliding_attention(caplog_vllm):
+    # A drafter with one full-attention layer shares its bucket with the
+    # target's own full attention; flagging that group would drop target blocks.
+    config = _dflash_grouping_config()
+    config.speculative_config.draft_model_config.hf_config.layer_types[-1] = (
+        "full_attention"
+    )
+    groups = get_kv_cache_groups(config, _qwen38_dflash_specs())
+
+    assert not any(g.is_eagle_group for g in groups)
+    assert "could be identified as the draft model's" in caplog_vllm.text
+
+
+def test_dflash_annotation_requires_dflash_method(caplog_vllm):
+    groups = get_kv_cache_groups(
+        _spec_decode_grouping_config(
+            "eagle3",
+            dflash=False,
+            draft_layer_types=["sliding_attention"] * 5,
+            total_num_hidden_layers=64,
+        ),
+        _qwen38_dflash_specs(),
+    )
+
+    assert not any(g.is_eagle_group for g in groups)
+    assert "could be identified as the draft model's" in caplog_vllm.text
+
+
+def test_dflash_annotation_skips_group_holding_target_layers(caplog_vllm):
+    # Target sliding-window layers of the same shape land in the same bucket as
+    # the drafter's; a count match would flag them and drop target blocks.
+    groups = get_kv_cache_groups(
+        _dflash_grouping_config(), _qwen38_dflash_specs(extra_sw_layers=3)
+    )
+
+    assert not any(g.is_eagle_group for g in groups)
+    assert any(set(_DFLASH_DRAFT_LAYERS) < set(g.layer_names) for g in groups)
+    assert "could be identified as the draft model's" in caplog_vllm.text
+
+
+def test_dflash_annotation_yields_to_an_already_flagged_group():
+    # Rules 1/2 keep precedence: a DSpark draft already marked must not have a
+    # second group flagged by rule 3.
+    common = dict(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16)
+    groups = [
+        KVCacheGroupSpec(
+            ["target.draft.attn"], FullAttentionSpec(**common), is_eagle_group=True
+        ),
+        KVCacheGroupSpec(
+            list(_DFLASH_DRAFT_LAYERS),
+            SlidingWindowSpec(sliding_window=128, **common),
+        ),
+    ]
+    kv_cache_utils._annotate_eagle_groups(
+        _dflash_grouping_config(), _qwen38_dflash_specs(), groups
+    )
+
+    assert [g.is_eagle_group for g in groups] == [True, False]
 
 
 def _deepseek_v4_specs(model_version="deepseek_v4"):
@@ -4163,3 +4321,93 @@ def test_sliding_window_group_size_bounded_by_bucket_size():
         )
         == 1
     )
+
+
+def _seat_budget_config(num_blocks: int) -> tuple[Any, KVCacheConfig]:
+    """Full-attention + Mamba-align groups: the shape where residency falls
+    below max_num_seqs at short contexts."""
+    common = dict(block_size=16, num_kv_heads=1, head_size=16, dtype=torch.float32)
+    groups = [
+        KVCacheGroupSpec(["model.layers.0.attn"], FullAttentionSpec(**common)),
+        KVCacheGroupSpec(
+            ["model.layers.1.linear_attn"],
+            MambaSpec(
+                block_size=16,
+                shapes=((1, 1),),
+                dtypes=(torch.float32,),
+                mamba_cache_mode="align",
+                num_speculative_blocks=7,
+            ),
+        ),
+    ]
+    kv_cache_config = KVCacheConfig(
+        num_blocks=num_blocks, kv_cache_tensors=[], kv_cache_groups=groups
+    )
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=32768),
+        cache_config=SimpleNamespace(block_size=16, mamba_cache_mode="align"),
+        scheduler_config=SimpleNamespace(max_num_seqs=4),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        max_in_flight_tokens=0,
+    )
+    return vllm_config, kv_cache_config
+
+
+def test_kv_cache_seat_budget_reports_residency_by_context_length(monkeypatch):
+    recorded: list[str] = []
+
+    def _info_once(msg, *args, **kwargs):
+        recorded.append(msg % args)
+
+    monkeypatch.setattr(kv_cache_utils.logger, "info_once", _info_once)
+
+    vllm_config, kv_cache_config = _seat_budget_config(num_blocks=9217)
+    kv_cache_utils.log_kv_cache_seat_budget(vllm_config, kv_cache_config)
+
+    (line,) = recorded
+    # 9217 blocks minus the null block at index 0.
+    assert "9216 usable blocks of 16 tokens" in line
+    # The Mamba group is the only one that does not grow with context:
+    # page * (2 + 7 speculative blocks).
+    assert "a request holds 9 blocks that do not grow with context" in line
+    assert "2057 in all at 32,768 tokens" in line
+    # 2048 full-attention blocks + 9 Mamba blocks at max model len; the low
+    # end at 1k charges 64 + 9, and the high end only the fixed 9.
+    assert "126-1024 at 1,024" in line
+    assert "4 at 32,768 tokens (max_num_seqs=4)" in line
+
+
+def test_kv_cache_seat_budget_says_nothing_without_usable_blocks(monkeypatch):
+    recorded: list[str] = []
+
+    def _info_once(msg, *args, **kwargs):
+        recorded.append(msg % args)
+
+    monkeypatch.setattr(kv_cache_utils.logger, "info_once", _info_once)
+
+    vllm_config, kv_cache_config = _seat_budget_config(num_blocks=1)
+    kv_cache_utils.log_kv_cache_seat_budget(vllm_config, kv_cache_config)
+    assert recorded == []
+    # The temporary max_model_len substitution is always restored.
+    assert vllm_config.model_config.max_model_len == 32768
+
+
+def test_update_kv_cache_capacity_logs_the_seat_budget_after_the_capacity_line(
+    monkeypatch,
+):
+    recorded: list[str] = []
+
+    def _info_once(msg, *args, **kwargs):
+        recorded.append(msg % args)
+
+    monkeypatch.setattr(kv_cache_utils.logger, "info_once", _info_once)
+    monkeypatch.delenv("VLLM_LOG_KV_GROUPS", raising=False)
+
+    vllm_config, kv_cache_config = _seat_budget_config(num_blocks=9217)
+    vllm_config.cache_config.kv_cache_size_tokens = 0
+    vllm_config.cache_config.kv_cache_max_concurrency = 0
+    kv_cache_utils.update_kv_cache_capacity(vllm_config, kv_cache_config)
+
+    assert len(recorded) == 2
+    assert recorded[0].startswith("GPU KV cache size:")
+    assert recorded[1].startswith("KV cache seat budget:")

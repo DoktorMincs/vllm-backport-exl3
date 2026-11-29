@@ -2154,7 +2154,7 @@ def _annotate_eagle_groups(
 ) -> None:
     """Flag the KV cache groups that hold drafter attention layers.
 
-    Two detection rules, in order of preference:
+    Three detection rules, in order of preference:
 
     1. Spec-driven. ``non_causal_multi_token_decode`` is declared on
        MLAAttentionSpec and set by drafter attention layers that run a
@@ -2172,6 +2172,12 @@ def _annotate_eagle_groups(
        ``use_deepseek_v4_fallback`` False. The caller gates this fallback on
        the configured model type.
        FIXME(yifan): avoid/generalize this hacky check.
+    3. DFlash, identified by layer names. Its drafter registers its attention
+       layers in the target's namespace right after the last target layer, with
+       a sliding-window spec that carries no marker of its own, so the only
+       sound signal is the exact set of layer names. Only used when no earlier
+       rule flagged a group. Disabled by ``VLLM_DFLASH_EAGLE_GROUP=0``. See
+       ``_annotate_dflash_sliding_window_group``.
 
     Args:
         vllm_config: Config supplying the speculative method, if any.
@@ -2192,13 +2198,99 @@ def _annotate_eagle_groups(
         ):
             group.is_eagle_group = True
 
-    if not use_deepseek_v4_fallback:
+    if use_deepseek_v4_fallback:
+        last_layer = next(reversed(kv_cache_spec))
+        for group in kv_cache_groups:
+            if last_layer in group.layer_names:
+                group.is_eagle_group = True
+                break
+
+    _annotate_dflash_sliding_window_group(vllm_config, kv_cache_groups)
+
+
+def _annotate_dflash_sliding_window_group(
+    vllm_config: VllmConfig,
+    kv_cache_groups: list[KVCacheGroupSpec],
+) -> None:
+    """Rule 3: flag the group holding exactly a DFlash drafter's layers.
+
+    Only runs when nothing is flagged yet, so the marker-based rules keep
+    precedence and a DSpark draft is never flagged twice.
+    """
+    if any(group.is_eagle_group for group in kv_cache_groups):
         return
-    last_layer = next(reversed(kv_cache_spec))
-    for group in kv_cache_groups:
-        if last_layer in group.layer_names:
-            group.is_eagle_group = True
-            break
+    draft_layers = _dflash_draft_layer_names(vllm_config)
+    if not draft_layers:
+        return
+    for group_idx, group in enumerate(kv_cache_groups):
+        layer_specs = list(iter_layer_specs(group.kv_cache_spec))
+        # Every layer must be plain sliding-window attention. The exact type
+        # check keeps out SlidingWindowMLASpec (a subclass) and any group with
+        # a Mamba or full-attention layer: flagging a Mamba group would widen
+        # its lookup window to two consecutive chunks, which align-mode
+        # checkpointing never produces, zeroing its reuse.
+        if not layer_specs or any(
+            type(spec) is not SlidingWindowSpec for spec in layer_specs
+        ):
+            continue
+        # Exact names, not a count: a group can hold target sliding-window
+        # layers next to the drafter's, and those must keep their blocks.
+        if set(group.layer_names) != draft_layers:
+            continue
+        group.is_eagle_group = True
+        logger.info(
+            "Flagging KV cache group %d (%s) as the DFlash drafter's: its "
+            "trailing block holds speculative KV and must not be reused.",
+            group_idx,
+            ", ".join(sorted(group.layer_names)),
+        )
+        return
+
+
+def _dflash_draft_layer_names(vllm_config: VllmConfig) -> set[str] | None:
+    """The KV cache layer names a DFlash drafter registers, or None.
+
+    The drafter reuses the target's attention layer class and registers its
+    layers in the target's namespace, starting right after the last target
+    layer (``start_layer_id = target_layer_num`` in qwen3_dflash.py), so the
+    names identify the drafter and reveal where grouping could have merged it
+    with target layers of the same cache shape.
+
+    Returns None unless every draft layer is sliding attention: a drafter with
+    a full-attention layer shares a bucket with the target's own full
+    attention, and flagging that group would drop target blocks.
+    """
+    spec_config = vllm_config.speculative_config
+    if spec_config is None:
+        return None
+    use_dflash = getattr(spec_config, "use_dflash", None)
+    if not callable(use_dflash) or not use_dflash():
+        return None
+    if os.environ.get("VLLM_DFLASH_EAGLE_GROUP", "").lower() in (
+        "0",
+        "false",
+        "no",
+        "off",
+    ):
+        return None
+    model_config = vllm_config.model_config
+    draft_hf_config = getattr(
+        getattr(spec_config, "draft_model_config", None), "hf_config", None
+    )
+    if model_config is None or draft_hf_config is None:
+        return None
+    layer_types = getattr(draft_hf_config, "layer_types", None)
+    num_layers = getattr(draft_hf_config, "num_hidden_layers", None)
+    if (
+        not isinstance(layer_types, list)
+        or not isinstance(num_layers, int)
+        or num_layers <= 0
+        or len(layer_types) != num_layers
+        or any(layer_type != "sliding_attention" for layer_type in layer_types)
+    ):
+        return None
+    start = model_config.get_total_num_hidden_layers()
+    return {f"model.layers.{start + i}.self_attn.attn" for i in range(num_layers)}
 
 
 def _warn_if_unannotated_eagle_mamba(
@@ -2390,6 +2482,7 @@ def update_kv_cache_capacity(
         f"{max_model_len:,}",
         max_concurrency,
     )
+    log_kv_cache_seat_budget(vllm_config, kv_cache_config)
     if os.environ.get("VLLM_LOG_KV_GROUPS", "").strip().lower() in (
         "1",
         "true",
@@ -2397,6 +2490,79 @@ def update_kv_cache_capacity(
         "on",
     ):
         _log_kv_groups(vllm_config, kv_cache_config)
+
+
+def _device_group_blocks(
+    vllm_config: VllmConfig, kv_cache_config: KVCacheConfig, num_tokens: int
+) -> list[int]:
+    """Blocks one request is charged in each KV group at ``num_tokens`` of
+    context: each group's admission cap (``max_memory_usage_bytes``, the figure
+    pool sizing and the runtime admission gate share), evaluated at
+    ``num_tokens`` instead of max_model_len."""
+    model_config = vllm_config.model_config
+    max_model_len = model_config.max_model_len
+    model_config.max_model_len = num_tokens
+    try:
+        return [
+            cdiv(
+                group.kv_cache_spec.max_memory_usage_bytes(vllm_config),
+                group.kv_cache_spec.page_size_bytes,
+            )
+            for group in kv_cache_config.kv_cache_groups
+        ]
+    finally:
+        model_config.max_model_len = max_model_len
+
+
+def log_kv_cache_seat_budget(
+    vllm_config: VllmConfig, kv_cache_config: KVCacheConfig
+) -> None:
+    """Log how many requests the pool holds at once, by context length.
+
+    max_num_seqs caps admission, not residency. On a hybrid model every
+    resident request holds recurrent-state blocks for its whole life, so the
+    pool can hold far fewer requests than max_num_seqs admits; the rest wait,
+    and a full pool preempts and recomputes. The existing capacity line gives
+    one number at max_model_len and says nothing about short prompts, which is
+    where the shortfall is worst.
+
+    No model shapes are assumed: the figures come from each group's admission
+    cap evaluated at each length and from ``num_blocks - 1`` (block 0 is the
+    null block). At the shortest length the line gives a range -- the low end
+    charges the full cap, the high end only the blocks that do not grow with
+    context, because a short request is usually charged less context than the
+    cap allows.
+    """
+    usable = kv_cache_config.num_blocks - 1  # block 0 is the null block
+    if usable <= 0:
+        return
+    max_model_len = vllm_config.model_config.max_model_len
+    lengths = [n for n in (1024, 32768) if n < max_model_len] + [max_model_len]
+    blocks = {
+        n: _device_group_blocks(vllm_config, kv_cache_config, n) for n in (1, *lengths)
+    }
+    total = {n: sum(per_group) for n, per_group in blocks.items()}
+    if not total[max_model_len]:
+        return
+    fixed = sum(a for a, b in zip(blocks[1], blocks[max_model_len]) if a == b)
+    parts = []
+    for n in lengths:
+        low = usable // total[n]
+        high = usable // fixed if fixed and n == lengths[0] else low
+        held = f"{low}" if high == low else f"{low}-{high}"
+        parts.append(f"{held} at {n:,}")
+    logger.info_once(
+        "KV cache seat budget: %d usable blocks of %d tokens; a request holds "
+        "%d blocks that do not grow with context, %d in all at %s tokens. "
+        "Resident requests by context length: %s tokens (max_num_seqs=%d)",
+        usable,
+        vllm_config.cache_config.block_size,
+        fixed,
+        total[max_model_len],
+        f"{max_model_len:,}",
+        ", ".join(parts),
+        vllm_config.scheduler_config.max_num_seqs,
+    )
 
 
 def _log_kv_groups(vllm_config: VllmConfig, kv_cache_config: KVCacheConfig) -> None:

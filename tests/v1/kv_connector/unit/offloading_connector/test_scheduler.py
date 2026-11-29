@@ -78,6 +78,81 @@ from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import RequestStatus
 
 
+def _qwen38_dflash_groups(*, flag_draft_group: bool):
+    """2 full-attention + 1 mamba + the drafter's sliding-window group.
+
+    Same shape as the deployed Qwen3.8-27B + DFlash2 config, collapsed to one
+    group per type with a 16-token block so the connector can be driven
+    directly.
+    """
+    common = dict(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
+    full = FullAttentionSpec(**common)
+    mamba = MambaSpec(
+        block_size=16,
+        shapes=((2048,),),
+        dtypes=(torch.float32,),
+        mamba_cache_mode="align",
+    )
+    sliding = SlidingWindowSpec(**common, sliding_window=64)
+    return [
+        KVCacheGroupSpec(["model.layers.0.attn"], full),
+        KVCacheGroupSpec(["model.layers.1.attn"], full),
+        KVCacheGroupSpec(["model.layers.2.linear_attn"], mamba),
+        KVCacheGroupSpec(
+            [f"model.layers.{64 + i}.self_attn.attn" for i in range(5)],
+            sliding,
+            is_eagle_group=flag_draft_group,
+        ),
+    ]
+
+
+def _offloading_scheduler(groups):
+    spec = SimpleNamespace(
+        tokens_per_block=tuple(g.kv_cache_spec.block_size for g in groups),
+        tokens_per_hash=16,
+        blocks_per_chunk=1,
+        offload_prompt_only=True,
+        kv_events_config=OffloadingKVEventsConfig(
+            enable_kv_cache_events=False, self_describing_kv_events=False
+        ),
+        get_manager=lambda: CPUOffloadingManager(num_chunks=100),
+    )
+    config = SimpleNamespace(
+        speculative_config=SimpleNamespace(use_eagle_block_drop=lambda: True),
+        cache_config=SimpleNamespace(
+            enable_prefix_caching=True, prefix_cache_retention_interval=None
+        ),
+        parallel_config=SimpleNamespace(world_size=1, decode_context_parallel_size=1),
+    )
+    return OffloadingConnectorScheduler(
+        spec,
+        config,
+        KVCacheConfig(num_blocks=256, kv_cache_tensors=[], kv_cache_groups=groups),
+    )
+
+
+def test_dflash_drafter_group_is_the_only_one_excluded_from_offload():
+    # Annotating only the drafter's group is what moves the volatile-tail
+    # exclusion off the target's full-attention and mamba groups.
+    sched = _offloading_scheduler(_qwen38_dflash_groups(flag_draft_group=True))
+    configs = sched.config.kv_group_configs
+    assert [c.is_eagle_group for c in configs] == [False, False, False, True]
+    # An EAGLE SWA group has no representable final-tail alignment, so its
+    # trailing chunk is never reconsidered at finish time.
+    assert sched._final_swa_alignment_blocks(configs[3]) is None
+    assert sched._final_swa_alignment_blocks(configs[0]) is None
+
+
+def test_without_the_flag_the_connector_excludes_no_group():
+    # The connector's own fallback flags nothing rather than everything, so
+    # the SWA group keeps its finish-time alignment and the full-attention
+    # groups lose no trailing chunk either way.
+    sched = _offloading_scheduler(_qwen38_dflash_groups(flag_draft_group=False))
+    configs = sched.config.kv_group_configs
+    assert not any(c.is_eagle_group for c in configs)
+    assert sched._final_swa_alignment_blocks(configs[3]) == 1
+
+
 @pytest.mark.parametrize("boundary", [3840, 3904])
 @pytest.mark.parametrize("eagle", [False, True])
 @pytest.mark.parametrize("left_state", ["present", "missing", "pending", "loading"])

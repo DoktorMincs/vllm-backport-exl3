@@ -700,3 +700,33 @@ def test_dsv4_five_group_eagle_store_lookup_round_trip():
     # The final 256-token segment has no lookahead block, so EAGLE falls back
     # to the previous aligned boundary instead of consuming all 768 tokens.
     assert hit == 512
+
+
+def test_dflash_drafter_group_narrows_the_eagle_flag_to_the_swa_group():
+    """Qwen3.8-27B + DFlash2: only the drafter's sliding-window group is a
+    draft group; the target's full-attention and mamba groups keep their
+    dense storage and their own eagle-free hit masks."""
+    swa = _swa(block_size=16, sliding_window=128)
+    target = [
+        KVCacheGroupSpec(["full"], _full(block_size=256)),
+        KVCacheGroupSpec(["mamba"], _mamba_align(block_size=256)),
+    ]
+    draft_layers = [f"model.layers.{64 + i}.self_attn.attn" for i in range(5)]
+
+    coord = _make_coord(
+        target + [KVCacheGroupSpec(draft_layers, swa, is_eagle_group=True)],
+        hash_block_size=16,
+        use_eagle=True,
+    )
+    assert coord.eagle_group_ids == {2}
+    # Full attention is not on the eagle path, so its store mask stays dense.
+    assert coord.store_mask(512)[0] is None
+
+    # Without the annotation the coordinator's flag-all fallback marks every
+    # group -- including mamba -- as a draft group.
+    coord = _make_coord(
+        target + [KVCacheGroupSpec(draft_layers, swa)],
+        hash_block_size=16,
+        use_eagle=True,
+    )
+    assert coord.eagle_group_ids == {0, 1, 2}
