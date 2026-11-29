@@ -45,6 +45,21 @@ _CTX_IN_GRAPH = os.environ.get("VLLM_DRAFT_CTX_IN_GRAPH", "0").lower() not in (
     "", "0", "false", "no", "off",
 )
 
+# (ladder key, BLOCK_SIZE) pairs already compiled by the warmup in
+# prepare_dflash_inputs. Process-wide: the compiled kernels live in the shared
+# Triton cache, so warming twice would only waste launches.
+_DFLASH_PREPARE_PREWARMED: set[tuple] = set()
+
+
+def _dflash_prewarm_enabled() -> bool:
+    # Read per call so VLLM_DFLASH_PREWARM=0 can be flipped without a rebuild.
+    return os.environ.get("VLLM_DFLASH_PREWARM", "").lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
 
 class DFlashSpeculator(DraftModelSpeculator):
     _speculator_name = "DFlash"  # For logging, so we can share methods with subclasses
@@ -981,41 +996,92 @@ def prepare_dflash_inputs(
     max_tokens_per_req = max_target_query_len + num_query_per_req
     BLOCK_SIZE = min(256, triton.next_power_of_2(max(1, max_tokens_per_req)))
     num_blocks = triton.cdiv(max_tokens_per_req, BLOCK_SIZE)
-    _prepare_dflash_inputs_kernel[(num_reqs, num_blocks)](
-        input_buffers.input_ids,
-        input_buffers.positions,
-        input_buffers.query_start_loc,
-        input_buffers.seq_lens,
-        query_slot_mapping,
-        context_positions,
-        context_slot_mapping,
-        sample_indices,
-        sample_pos,
-        sample_idx_mapping,
-        temperature,
-        seeds,
-        input_batch.positions,
-        input_batch.query_start_loc,
-        input_batch.idx_mapping,
-        last_sampled,
-        next_prefill_tokens,
-        num_sampled,
-        num_rejected,
-        input_temperature,
-        input_seeds,
-        block_table,
-        block_table.stride(0),
-        parallel_drafting_token_id,
-        block_size,
-        num_query_per_req,
-        num_speculative_steps,
-        max_num_reqs,
-        max_num_tokens,
-        max_model_len,
-        cp_rank,
-        SAMPLE_FROM_ANCHOR=sample_from_anchor,
-        PAD_SLOT_ID=PAD_SLOT_ID,
-        CP_SIZE=cp_size,
-        CP_INTERLEAVE=cp_interleave,
-        BLOCK_SIZE=BLOCK_SIZE,
-    )
+
+    def _launch(block_size_constexpr: int, grid_blocks: int) -> None:
+        _prepare_dflash_inputs_kernel[(num_reqs, grid_blocks)](
+            input_buffers.input_ids,
+            input_buffers.positions,
+            input_buffers.query_start_loc,
+            input_buffers.seq_lens,
+            query_slot_mapping,
+            context_positions,
+            context_slot_mapping,
+            sample_indices,
+            sample_pos,
+            sample_idx_mapping,
+            temperature,
+            seeds,
+            input_batch.positions,
+            input_batch.query_start_loc,
+            input_batch.idx_mapping,
+            last_sampled,
+            next_prefill_tokens,
+            num_sampled,
+            num_rejected,
+            input_temperature,
+            input_seeds,
+            block_table,
+            block_table.stride(0),
+            parallel_drafting_token_id,
+            block_size,
+            num_query_per_req,
+            num_speculative_steps,
+            max_num_reqs,
+            max_num_tokens,
+            max_model_len,
+            cp_rank,
+            SAMPLE_FROM_ANCHOR=sample_from_anchor,
+            PAD_SLOT_ID=PAD_SLOT_ID,
+            CP_SIZE=cp_size,
+            CP_INTERLEAVE=cp_interleave,
+            BLOCK_SIZE=block_size_constexpr,
+        )
+
+    # BLOCK_SIZE is a constexpr, so every distinct rung is a separate JIT
+    # compilation, and a rung observed for the first time costs seconds. The
+    # boot-time paths only reach the small rungs -- the dummy runs are
+    # decode-shaped and the kernel warmup prefill is `decode_query_len + 1`
+    # tokens long -- while a chunked prefill of `max_num_scheduled_tokens`
+    # reaches the top of the ladder, so without this the first real request
+    # pays the compile. Warm every rung first. Each warm launch runs with one
+    # block per request; grid axis 0 stays num_reqs so the last-request padding
+    # branch in the kernel fires exactly as it does for the real launch, and
+    # the real launch that follows rewrites those rows with the same values,
+    # so no warm value is left behind. VLLM_DFLASH_PREWARM=0 turns this off.
+    if _dflash_prewarm_enabled() and not (
+        torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+    ):
+        # Every entry is a scalar Triton may specialize on, and the block table
+        # shape differs per draft KV cache group, so each group warms on its
+        # own. The compiling rung is part of the key, not of the shape.
+        ladder_key = (
+            input_buffers.input_ids.device,
+            num_query_per_req,
+            sample_from_anchor,
+            block_size,
+            block_table.stride(0),
+            num_speculative_steps,
+            cp_size,
+            cp_interleave,
+        )
+        warmed: list[int] = []
+        rung = min(256, triton.next_power_of_2(max(1, 1 + num_query_per_req)))
+        while rung <= 256:
+            # The rung the real launch below uses compiles there anyway.
+            if (
+                rung != BLOCK_SIZE
+                and (ladder_key, rung) not in _DFLASH_PREPARE_PREWARMED
+            ):
+                _launch(rung, 1)
+                _DFLASH_PREPARE_PREWARMED.add((ladder_key, rung))
+                warmed.append(rung)
+            rung *= 2
+        if warmed:
+            logger.info(
+                "Pre-warmed _prepare_dflash_inputs_kernel BLOCK_SIZE rungs %s "
+                "(%d-token rung compiles on this launch).",
+                warmed,
+                BLOCK_SIZE,
+            )
+
+    _launch(BLOCK_SIZE, num_blocks)
