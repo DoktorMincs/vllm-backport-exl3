@@ -6515,3 +6515,45 @@ def test_update_draft_token_ids_in_output_strips_padding(monkeypatch):
         -1,
     ]
     assert scheduler_output.num_invalid_spec_tokens == {request.request_id: 2}
+
+
+def test_finished_request_logs_one_completion_line(monkeypatch):
+    """A request that leaves the scheduler finished emits one INFO line.
+
+    Before it, a completed request, a client-aborted one and one dropped for
+    another reason were indistinguishable after the fact: v1 has no completion
+    line at all, and the only lifecycle lines it has are gated behind
+    --enable-log-requests.
+    """
+    from vllm.v1.core.sched import scheduler as scheduler_module
+
+    recorded: list[str] = []
+
+    def _info(msg, *args, **kwargs):
+        recorded.append(msg % args)
+
+    monkeypatch.setattr(scheduler_module.logger, "info", _info)
+
+    scheduler = create_scheduler()
+    request = create_requests(num_requests=1, num_tokens=10, max_tokens=1)[0]
+    scheduler.add_request(request)
+
+    scheduler_output = scheduler.schedule()
+    model_output = ModelRunnerOutput(
+        req_ids=[request.request_id],
+        req_id_to_index={request.request_id: 0},
+        sampled_token_ids=[[1000]],
+        logprobs=None,
+        prompt_logprobs_dict={},
+        pooler_output=[],
+    )
+    scheduler.update_from_output(scheduler_output, model_output)
+
+    (line,) = [r for r in recorded if r.startswith("Request finished:")]
+    assert request.request_id in line
+    # max_tokens=1: the request stops on length, and the line reports the
+    # finish reason the client sees and both token counts.
+    assert "finish_reason=length" in line
+    assert "prompt_tokens=10" in line
+    assert "generated_tokens=1" in line
+    assert "elapsed_s=" in line

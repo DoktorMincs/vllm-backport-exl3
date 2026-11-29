@@ -2146,6 +2146,23 @@ class Scheduler(SchedulerInterface):
                 finished = self._handle_stopped_request(request)
                 if finished:
                     kv_transfer_params, ec_transfer_params = self._free_request(request)
+                    # One line per request that leaves the scheduler finished.
+                    # v1 logs no completion at all -- the only lifecycle lines
+                    # are "Added request" and the abort lines, both gated
+                    # behind --enable-log-requests -- so after the fact a
+                    # completed request, a client-aborted one and one dropped
+                    # for another reason are indistinguishable. finish_reason
+                    # is the one the client sees: it was captured above, before
+                    # _handle_stopped_request could reset the status.
+                    logger.info(
+                        "Request finished: req %s finish_reason=%s "
+                        "prompt_tokens=%d generated_tokens=%d elapsed_s=%.2f",
+                        request.request_id,
+                        finish_reason,
+                        request.num_prompt_tokens,
+                        request.num_output_tokens,
+                        max(0.0, time.time() - request.arrival_time),
+                    )
 
                 if status_before_stop == RequestStatus.RUNNING:
                     stopped_running_reqs.add(request)
